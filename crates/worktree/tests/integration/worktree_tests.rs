@@ -4422,6 +4422,7 @@ fn randomly_mutate_worktree(
                     Default::default(),
                     encoding_rs::UTF_8,
                     false,
+                    None,
                     cx,
                 );
                 cx.background_spawn(async move {

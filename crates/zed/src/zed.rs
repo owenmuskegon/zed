@@ -5420,6 +5420,7 @@ mod tests {
                             format: true,
                             force_format: false,
                             autosave: false,
+                            allow_authorization: false,
                         },
                         project.clone(),
                         window,

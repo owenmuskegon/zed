@@ -3547,6 +3547,29 @@ impl Project {
         })
     }
 
+    pub fn save_buffers_with_authorization(
+        &self,
+        buffers: HashSet<Entity<Buffer>>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        if !self.is_local() || (!cfg!(target_os = "macos") && !self.fs().is_fake()) {
+            return self.save_buffers(buffers, cx);
+        }
+
+        // A multi-buffer save must not present several authorization dialogs at once.
+        let store = self.buffer_store.clone();
+        cx.spawn(async move |_, cx| {
+            for buffer in buffers {
+                store
+                    .update(cx, |store, cx| {
+                        store.save_buffer_with_options(buffer, true, cx)
+                    })
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn save_buffer(&self, buffer: Entity<Buffer>, cx: &mut Context<Self>) -> Task<Result<()>> {
         self.buffer_store
             .update(cx, |buffer_store, cx| buffer_store.save_buffer(buffer, cx))

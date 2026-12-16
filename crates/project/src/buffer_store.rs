@@ -394,6 +394,7 @@ impl LocalBufferStore {
         worktree: Entity<Worktree>,
         path: Arc<RelPath>,
         old_file: Option<Option<Arc<dyn language::File>>>,
+        allow_authorization: bool,
         cx: &mut Context<BufferStore>,
     ) -> Task<Result<()>> {
         let buffer = buffer_handle.read(cx);
@@ -410,8 +411,20 @@ impl LocalBufferStore {
                 .as_ref()
                 .is_some_and(|file| file.disk_state() == DiskState::New);
 
+        let authorize_overwrite = file
+            .as_ref()
+            .filter(|_| allow_authorization && old_file.is_none() && !buffer.read_only())
+            .and_then(|file| file.disk_state().mtime());
         let save = worktree.update(cx, |worktree, cx| {
-            worktree.write_file(path, text, line_ending, encoding, has_bom, cx)
+            worktree.write_file_with_options(
+                path,
+                text,
+                line_ending,
+                encoding,
+                has_bom,
+                authorize_overwrite,
+                cx,
+            )
         });
 
         cx.spawn(async move |this, cx| {
@@ -660,13 +673,21 @@ impl LocalBufferStore {
     fn save_buffer(
         &self,
         buffer: Entity<Buffer>,
+        allow_authorization: bool,
         cx: &mut Context<BufferStore>,
     ) -> Task<Result<()>> {
         let Some(file) = File::from_dyn(buffer.read(cx).file()) else {
             return Task::ready(Err(anyhow!("buffer doesn't have a file")));
         };
         let worktree = file.worktree.clone();
-        self.save_local_buffer(buffer, worktree, file.path.clone(), None, cx)
+        self.save_local_buffer(
+            buffer,
+            worktree,
+            file.path.clone(),
+            None,
+            allow_authorization,
+            cx,
+        )
     }
 
     fn save_buffer_as(
@@ -683,7 +704,7 @@ impl LocalBufferStore {
             return Task::ready(Err(anyhow!("no such worktree")));
         };
         let old_file = buffer.read(cx).file().cloned();
-        self.save_local_buffer(buffer, worktree, path.path, Some(old_file), cx)
+        self.save_local_buffer(buffer, worktree, path.path, Some(old_file), false, cx)
     }
 
     #[ztracing::instrument(skip_all)]
@@ -989,8 +1010,17 @@ impl BufferStore {
         buffer: Entity<Buffer>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        self.save_buffer_with_options(buffer, false, cx)
+    }
+
+    pub(crate) fn save_buffer_with_options(
+        &mut self,
+        buffer: Entity<Buffer>,
+        allow_authorization: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
         match &mut self.state {
-            BufferStoreState::Local(this) => this.save_buffer(buffer, cx),
+            BufferStoreState::Local(this) => this.save_buffer(buffer, allow_authorization, cx),
             BufferStoreState::Remote(this) => this.save_remote_buffer(buffer, None, cx),
         }
     }

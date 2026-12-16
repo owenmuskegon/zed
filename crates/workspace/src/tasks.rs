@@ -186,14 +186,15 @@ impl Workspace {
         let save_action = match save_strategy {
             SaveStrategy::All => {
                 let save_all = workspace.update_in(cx, |workspace, window, cx| {
-                    let task = workspace.save_all_internal(SaveIntent::SaveAll, true, window, cx);
+                    let task =
+                        workspace.save_all_internal(SaveIntent::SaveForTask, true, window, cx);
                     cx.background_spawn(async { task.await.map(|_| ()) })
                 });
                 save_all.ok()
             }
             SaveStrategy::Current => {
                 let save_current = workspace.update_in(cx, |workspace, window, cx| {
-                    workspace.save_active_item(SaveIntent::SaveAll, window, cx)
+                    workspace.save_active_item(SaveIntent::SaveForTask, window, cx)
                 });
                 save_current.ok()
             }

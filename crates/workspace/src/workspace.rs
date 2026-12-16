@@ -4015,7 +4015,7 @@ impl Workspace {
             window,
             cx,
         )
-        .detach_and_log_err(cx);
+        .detach_and_prompt_err("Failed to save", window, cx, |_, _, _| None);
     }
 
     fn send_keystrokes(

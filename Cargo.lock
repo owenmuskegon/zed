@@ -6673,6 +6673,8 @@ dependencies = [
  "proto",
  "rope",
  "rustix",
+ "security-framework",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "slotmap",

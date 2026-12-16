@@ -41,6 +41,7 @@ pub struct SaveOptions {
     pub format: bool,
     pub force_format: bool,
     pub autosave: bool,
+    pub allow_authorization: bool,
 }
 
 impl Default for SaveOptions {
@@ -49,6 +50,7 @@ impl Default for SaveOptions {
             format: true,
             force_format: false,
             autosave: false,
+            allow_authorization: false,
         }
     }
 }

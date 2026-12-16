@@ -54,7 +54,7 @@ use ui::{
     CommonAnimationExt, IconButtonShape, KeyBinding, Toggleable, Tooltip, prelude::*,
     utils::SearchInputWidth,
 };
-use util::{ResultExt as _, paths::PathMatcher};
+use util::paths::PathMatcher;
 use workspace::{
     DeploySearch, ItemNavHistory, NewSearch, ToolbarItemEvent, ToolbarItemLocation,
     ToolbarItemView, Workspace, WorkspaceId,
@@ -1955,20 +1955,29 @@ impl ProjectSearchView {
                 let result = result_channel.await?;
                 let should_save = result == 0;
                 if should_save {
-                    this.update_in(cx, |this, window, cx| {
+                    let save = this.update_in(cx, |this, window, cx| {
                         this.save(
                             SaveOptions {
-                                format: true,
-                                force_format: false,
-                                autosave: false,
+                                allow_authorization: true,
+                                ..Default::default()
                             },
                             project,
                             window,
                             cx,
                         )
-                    })?
-                    .await
-                    .log_err();
+                    })?;
+                    if let Err(error) = save.await {
+                        if !error.is::<fs::SaveAuthorizationCanceled>() {
+                            cx.prompt(
+                                gpui::PromptLevel::Critical,
+                                "Failed to save",
+                                Some(&format!("{error:#}")),
+                                &["OK"],
+                            )
+                            .await?;
+                        }
+                        return Ok(());
+                    }
                 }
 
                 result != 2
@@ -8899,7 +8908,7 @@ pub mod tests {
         fs.insert_tree(
             path!("/dir"),
             json!({
-                "one.rs": "const ONE: usize = 1;",
+                "one.rs": "const ONE: usize = 1;\n",
                 "two.rs": "const TWO: usize = 2;",
             }),
         )
@@ -8949,6 +8958,25 @@ pub mod tests {
              silently replaces the dirty excerpts without any save prompt"
         );
         assert_eq!(match_count(&search, cx), 1);
+
+        fs.require_save_authorization(path!("/dir/one.rs").as_ref(), || {
+            Box::pin(async { Err(fs::SaveAuthorizationCanceled.into()) })
+        });
+        let search_again = search_view
+            .update(cx, |view, window, cx| {
+                view.prompt_to_save_if_dirty_then_search(window, cx)
+            })
+            .expect("search window");
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Save");
+        search_again
+            .await
+            .expect("cancel the search on authorization cancellation");
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(
+            search.read_with(cx, |search, _| search.search_id),
+            search_id_after_typing
+        );
 
         type_query("", cx);
         assert_eq!(

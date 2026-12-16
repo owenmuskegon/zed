@@ -92,6 +92,8 @@ pub enum SaveIntent {
     /// write any files that have local changes
     /// prompt before overwriting on-disk changes
     SaveAll,
+    #[serde(skip)]
+    SaveForTask,
     /// always prompt for a new path
     SaveAs,
     /// prompt "you have unsaved changes" before writing
@@ -2022,7 +2024,7 @@ impl Pane {
                     let Some(pane_handle) = pane.upgrade() else {
                         return Ok(());
                     };
-                    match Self::save_item(
+                    match Self::try_save_item(
                         project.clone(),
                         pane_handle,
                         &*item_to_close,
@@ -2036,6 +2038,7 @@ impl Pane {
                                 should_close = false;
                             }
                         }
+                        Err(err) if err.is::<fs::SaveAuthorizationCanceled>() => return Ok(()),
                         Err(err) => {
                             let answer = pane.update_in(cx, |_, window, cx| {
                                 let detail = Self::file_names_for_prompt(
@@ -2044,7 +2047,7 @@ impl Pane {
                                 );
                                 window.prompt(
                                     PromptLevel::Warning,
-                                    &format!("Unable to save file: {err}"),
+                                    &format!("Unable to save file: {err:#}"),
                                     Some(&detail),
                                     &["Close Without Saving", "Cancel"],
                                     cx,
@@ -2239,6 +2242,19 @@ impl Pane {
         save_intent: SaveIntent,
         cx: &mut AsyncWindowContext,
     ) -> Result<bool> {
+        match Self::try_save_item(project, pane, item, save_intent, cx).await {
+            Err(error) if error.is::<fs::SaveAuthorizationCanceled>() => Ok(false),
+            result => result,
+        }
+    }
+
+    async fn try_save_item(
+        project: Entity<Project>,
+        pane: Entity<Pane>,
+        item: &dyn ItemHandle,
+        save_intent: SaveIntent,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<bool> {
         const CONFLICT_MESSAGE: &str = "This file has changed on disk since you started editing it. Do you want to overwrite it?";
 
         const DELETED_MESSAGE: &str = "This file has been deleted on disk since you started editing it. Do you want to recreate it?";
@@ -2305,6 +2321,14 @@ impl Pane {
 
         let should_format = save_intent != SaveIntent::SaveWithoutFormat;
         let force_format = save_intent == SaveIntent::FormatAndSave;
+        let mut allow_authorization = matches!(
+            save_intent,
+            SaveIntent::Save
+                | SaveIntent::SaveAll
+                | SaveIntent::FormatAndSave
+                | SaveIntent::SaveWithoutFormat
+                | SaveIntent::Overwrite
+        );
 
         if has_conflict && can_save {
             if has_deleted_file && is_singleton {
@@ -2326,6 +2350,7 @@ impl Pane {
                                     format: should_format,
                                     force_format,
                                     autosave: false,
+                                    allow_authorization: false,
                                 },
                                 project,
                                 window,
@@ -2355,12 +2380,14 @@ impl Pane {
                 })?;
                 match answer.await {
                     Ok(0) => {
+                        allow_authorization = save_intent != SaveIntent::SaveForTask;
                         pane.update_in(cx, |_, window, cx| {
                             item.save(
                                 SaveOptions {
                                     format: should_format,
                                     force_format,
                                     autosave: false,
+                                    allow_authorization,
                                 },
                                 project,
                                 window,
@@ -2409,7 +2436,7 @@ impl Pane {
                             }
                         });
                         match answer {
-                            Ok(0) => {}
+                            Ok(0) => allow_authorization = true,
                             Ok(1) => {
                                 // Don't save this file - reload from disk to discard changes
                                 pane.update_in(cx, |pane, _, cx| {
@@ -2443,6 +2470,7 @@ impl Pane {
                             format: should_format,
                             force_format,
                             autosave: false,
+                            allow_authorization,
                         },
                         project,
                         window,
@@ -2503,6 +2531,7 @@ impl Pane {
                             SaveOptions {
                                 format: true,
                                 autosave: false,
+                                allow_authorization: false,
                                 force_format,
                             },
                             project,
@@ -2521,7 +2550,8 @@ impl Pane {
                 item: item.downgrade_item(),
                 save_intent,
             });
-            true
+            // A save can wait on a system dialog while the user makes more edits.
+            !allow_authorization || !is_singleton || !item.is_dirty(cx)
         }))
     }
 
@@ -2541,6 +2571,7 @@ impl Pane {
                     format,
                     force_format: false,
                     autosave: true,
+                    allow_authorization: false,
                 },
                 project,
                 window,

@@ -54,6 +54,9 @@ windows.workspace = true
 dunce.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+rustix = { workspace = true, features = ["net"] }
+security-framework.workspace = true
+security-framework-sys.workspace = true
 unicode-normalization = "0.1"
 
 [dev-dependencies]

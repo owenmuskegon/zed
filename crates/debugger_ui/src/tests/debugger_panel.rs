@@ -1590,6 +1590,7 @@ async fn test_send_breakpoints_when_editor_has_been_saved(
                     format: true,
                     force_format: false,
                     autosave: false,
+                    allow_authorization: false,
                 },
                 project.clone(),
                 window,

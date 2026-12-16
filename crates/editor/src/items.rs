@@ -1010,7 +1010,11 @@ impl Item for Editor {
             if !buffers_to_save.is_empty() {
                 project
                     .update(cx, |project, cx| {
-                        project.save_buffers(buffers_to_save.clone(), cx)
+                        if options.allow_authorization && !options.autosave {
+                            project.save_buffers_with_authorization(buffers_to_save, cx)
+                        } else {
+                            project.save_buffers(buffers_to_save, cx)
+                        }
                     })
                     .await?;
             }
@@ -2607,7 +2611,7 @@ pub(crate) fn handle_lsp_show_document(
 mod tests {
     use crate::editor_tests::init_test;
     use fs::Fs;
-    use workspace::MultiWorkspace;
+    use workspace::{MultiWorkspace, SaveIntent};
 
     use super::*;
     use fs::MTime;
@@ -2619,6 +2623,210 @@ mod tests {
     use util::{path, paths::PathWithPosition, rel_path::RelPath};
     use workspace::item::ItemHandle as _;
     use workspace::path_link::{OpenTarget, OpenTargetFoundBy};
+
+    async fn authorized_save_fixture(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Arc<FakeFs>,
+        Entity<Workspace>,
+        Entity<Buffer>,
+        &mut VisualTestContext,
+    ) {
+        init_test(cx, |_| {});
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"hosts": "original\n"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/dir/hosts"), cx)
+            })
+            .await
+            .expect("open hosts");
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_project_item::<Editor>(
+                None,
+                buffer.clone(),
+                true,
+                true,
+                false,
+                false,
+                window,
+                cx,
+            );
+        });
+        buffer.update(cx, |buffer, cx| {
+            buffer.set_text("edited\n", cx);
+        });
+        cx.run_until_parked();
+        (fs, workspace, buffer, cx)
+    }
+
+    #[gpui::test]
+    async fn test_authorized_save_only_for_explicit_saves(cx: &mut gpui::TestAppContext) {
+        let (fs, workspace, buffer, cx) = authorized_save_fixture(cx).await;
+        let path = Path::new(path!("/dir/hosts"));
+        fs.require_save_authorization(path, || Box::pin(async { Ok(()) }));
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        let background = project.update(cx, |project, cx| project.save_buffer(buffer.clone(), cx));
+        assert!(background.await.is_err());
+        let autosave = workspace.update_in(cx, |workspace, window, cx| {
+            let item = workspace.active_item(cx).expect("active editor");
+            Pane::autosave_item(item.as_ref(), project, window, cx)
+        });
+        assert!(autosave.await.is_err());
+        let task_save = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.save_active_item(SaveIntent::SaveForTask, window, cx)
+        });
+        assert!(task_save.await.is_err());
+        assert_eq!(fs.read_file_sync(path).expect("read hosts"), b"original\n");
+        assert!(buffer.read_with(cx, |buffer, _| buffer.is_dirty()));
+
+        buffer.update(cx, |buffer, cx| {
+            buffer.set_has_bom(true);
+            buffer.set_line_ending(language::LineEnding::Windows, cx);
+        });
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.save_active_item(SaveIntent::SaveWithoutFormat, window, cx)
+            })
+            .await
+            .expect("user-approved save");
+        cx.run_until_parked();
+        assert_eq!(
+            fs.read_file_sync(path).expect("read hosts"),
+            b"\xef\xbb\xbfedited\r\n"
+        );
+        buffer.read_with(cx, |buffer, _| {
+            assert!(!buffer.is_dirty());
+            assert!(!buffer.has_conflict());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_authorized_save_cancel_and_deny(cx: &mut gpui::TestAppContext) {
+        let (fs, workspace, buffer, cx) = authorized_save_fixture(cx).await;
+        let path = Path::new(path!("/dir/hosts"));
+        fs.require_save_authorization(path, || {
+            Box::pin(async { Err(fs::SaveAuthorizationCanceled.into()) })
+        });
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let item = pane.read_with(cx, |pane, _| pane.active_item().expect("active editor"));
+        let close = pane.update_in(cx, |pane, window, cx| {
+            pane.close_item_by_id(item.item_id(), SaveIntent::Close, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Save");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        close
+            .await
+            .expect("canceling the authorization should cancel closing");
+        assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 1);
+        assert!(buffer.read_with(cx, |buffer, _| buffer.is_dirty()));
+
+        fs.require_save_authorization(path, || {
+            Box::pin(async { anyhow::bail!("authorization denied") })
+        });
+        let error = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.save_active_item(SaveIntent::Save, window, cx)
+            })
+            .await
+            .expect_err("authorization denial should reach the UI");
+        assert!(error.to_string().contains("authorization denied"));
+        assert!(buffer.read_with(cx, |buffer, _| buffer.is_dirty()));
+        assert_eq!(fs.read_file_sync(path).expect("read hosts"), b"original\n");
+    }
+
+    #[gpui::test]
+    async fn test_authorized_save_all_stops_on_cancel(cx: &mut gpui::TestAppContext) {
+        let (fs, workspace, first, cx) = authorized_save_fixture(cx).await;
+        let hosts = Path::new(path!("/dir/hosts"));
+        let second_path = Path::new(path!("/dir/second.txt"));
+        fs.insert_file(second_path, b"\xff\xfeA\0".to_vec()).await;
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        let second = project
+            .update(cx, |project, cx| project.open_local_buffer(second_path, cx))
+            .await
+            .expect("open UTF-16 file");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_project_item::<Editor>(
+                None,
+                second.clone(),
+                true,
+                true,
+                false,
+                false,
+                window,
+                cx,
+            );
+        });
+        second.update(cx, |buffer, cx| {
+            buffer.set_text("B\n", cx);
+        });
+        fs.require_save_authorization(hosts, || {
+            Box::pin(async { Err(fs::SaveAuthorizationCanceled.into()) })
+        });
+        fs.require_save_authorization(second_path, || Box::pin(async { Ok(()) }));
+        cx.dispatch_action(workspace::SaveAll { save_intent: None });
+        assert!(!cx.has_pending_prompt());
+        assert!(first.read_with(cx, |buffer, _| buffer.is_dirty()));
+        assert!(second.read_with(cx, |buffer, _| buffer.is_dirty()));
+        assert_eq!(
+            fs.read_file_sync(second_path).expect("read UTF-16 file"),
+            b"\xff\xfeA\0"
+        );
+
+        fs.require_save_authorization(hosts, || Box::pin(async { Ok(()) }));
+        cx.dispatch_action(workspace::SaveAll { save_intent: None });
+        assert_eq!(fs.read_file_sync(hosts).expect("read hosts"), b"edited\n");
+        assert_eq!(
+            fs.read_file_sync(second_path).expect("read UTF-16 file"),
+            b"\xff\xfeB\0\n\0"
+        );
+        assert!(!first.read_with(cx, |buffer, _| buffer.is_dirty()));
+        assert!(!second.read_with(cx, |buffer, _| buffer.is_dirty()));
+    }
+
+    #[gpui::test]
+    async fn test_authorized_save_keeps_edits_made_during_prompt(cx: &mut gpui::TestAppContext) {
+        let (fs, workspace, buffer, cx) = authorized_save_fixture(cx).await;
+        let path = Path::new(path!("/dir/hosts"));
+        let (approve, approval) = futures::channel::oneshot::channel();
+        let approval = std::sync::Mutex::new(Some(approval));
+        fs.require_save_authorization(path, move || {
+            let approval = approval
+                .lock()
+                .expect("approval lock")
+                .take()
+                .expect("single prompt");
+            Box::pin(async move { Ok(approval.await?) })
+        });
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let item = pane.read_with(cx, |pane, _| pane.active_item().expect("active editor"));
+        let save = pane.update_in(cx, |pane, window, cx| {
+            pane.close_item_by_id(item.item_id(), SaveIntent::Close, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Save");
+        cx.run_until_parked();
+        buffer.update(cx, |buffer, cx| {
+            buffer.set_text("edited again\n", cx);
+        });
+        approve.send(()).expect("pending authorization");
+        save.await.expect("authorized save");
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 1);
+        assert_eq!(fs.read_file_sync(path).expect("read hosts"), b"edited\n");
+        buffer.read_with(cx, |buffer, _| {
+            assert_eq!(buffer.text(), "edited again\n");
+            assert!(buffer.is_dirty());
+        });
+    }
 
     #[gpui::test]
     fn test_read_only_toggle_requires_singleton_buffer(cx: &mut gpui::TestAppContext) {
@@ -3536,6 +3744,7 @@ mod tests {
                     format: false,
                     force_format: false,
                     autosave: false,
+                    allow_authorization: false,
                 },
                 project.clone(),
                 window,

@@ -10,8 +10,8 @@ use file_content::{
     ByteContent, DecodingReader, decode_byte_header, detect_encoding, encode_text, read_byte_header,
 };
 use fs::{
-    Fs, MTime, PathEvent, PathEventKind, RemoveOptions, TrashId, TrashRestoreError, Watcher,
-    copy_recursive, read_dir_items,
+    Fs, MTime, PathEvent, PathEventKind, RemoveOptions, SaveContent, TrashId, TrashRestoreError,
+    Watcher, copy_recursive, read_dir_items,
 };
 use futures::{
     FutureExt as _, Stream, StreamExt,
@@ -973,10 +973,29 @@ impl Worktree {
         has_bom: bool,
         cx: &Context<Worktree>,
     ) -> Task<Result<Arc<File>>> {
+        self.write_file_with_options(path, text, line_ending, encoding, has_bom, None, cx)
+    }
+
+    pub fn write_file_with_options(
+        &self,
+        path: Arc<RelPath>,
+        text: Rope,
+        line_ending: LineEnding,
+        encoding: &'static Encoding,
+        has_bom: bool,
+        authorize_overwrite: Option<MTime>,
+        cx: &Context<Worktree>,
+    ) -> Task<Result<Arc<File>>> {
         match self {
-            Worktree::Local(this) => {
-                this.write_file(path, text, line_ending, encoding, has_bom, cx)
-            }
+            Worktree::Local(this) => this.write_file(
+                path,
+                text,
+                line_ending,
+                encoding,
+                has_bom,
+                authorize_overwrite,
+                cx,
+            ),
             Worktree::Remote(_) => {
                 Task::ready(Err(anyhow!("remote worktree can't yet write files")))
             }
@@ -1881,6 +1900,7 @@ impl LocalWorktree {
         line_ending: LineEnding,
         encoding: &'static Encoding,
         has_bom: bool,
+        authorize_overwrite: Option<MTime>,
         cx: &Context<Worktree>,
     ) -> Task<Result<Arc<File>>> {
         let fs = self.fs.clone();
@@ -1891,26 +1911,15 @@ impl LocalWorktree {
             let fs = fs.clone();
             let abs_path = abs_path.clone();
             async move {
-                // For UTF-8, use the optimized `fs.save` which writes Rope chunks directly to disk
-                // without allocating a contiguous string.
-                if encoding == encoding_rs::UTF_8 && !has_bom {
-                    return fs.save(&abs_path, &text, line_ending).await;
-                }
-
-                // For legacy encodings (e.g. Shift-JIS), we fall back to converting the entire Rope
-                // to a String/Bytes in memory before writing.
-                //
-                // Note: This is inefficient for very large files compared to the streaming approach above,
-                // but supporting streaming writes for arbitrary encodings would require a significant
-                // refactor of the `fs` crate to expose a Writer interface.
-                let text_string = text.to_string();
-                let normalized_text = match line_ending {
-                    LineEnding::Unix => text_string,
-                    LineEnding::Windows => text_string.replace('\n', "\r\n"),
+                let content = if encoding == encoding_rs::UTF_8 && !has_bom {
+                    SaveContent::Text(&text, line_ending)
+                } else {
+                    let normalized_text =
+                        text::chunks_with_line_ending(&text, line_ending).collect();
+                    SaveContent::Bytes(encode_text(normalized_text, encoding, has_bom))
                 };
-
-                let bytes = encode_text(normalized_text, encoding, has_bom);
-                fs.write(&abs_path, &bytes).await
+                fs.save_buffer(&abs_path, content, authorize_overwrite)
+                    .await
             }
         });
 

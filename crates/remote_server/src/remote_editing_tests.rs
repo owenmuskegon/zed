@@ -282,6 +282,41 @@ async fn test_remote_auto_fetch(cx: &mut TestAppContext, server_cx: &mut TestApp
 }
 
 #[gpui::test]
+async fn test_authorized_save_stays_local(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    let path = Path::new(path!("/code/hosts"));
+    fs.insert_tree(path!("/code"), json!({"hosts": "original"}))
+        .await;
+    fs.require_save_authorization(path, || Box::pin(async { Ok(()) }));
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code"), true, cx)
+        })
+        .await
+        .expect("open remote worktree");
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer((worktree_id, rel_path("hosts")), cx)
+        })
+        .await
+        .expect("open remote buffer");
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_text("edited", cx);
+    });
+    let save = project.update(cx, |project, cx| {
+        project.save_buffers_with_authorization([buffer.clone()].into_iter().collect(), cx)
+    });
+    assert!(save.await.is_err());
+    assert!(buffer.read_with(cx, |buffer, _| buffer.is_dirty()));
+    assert_eq!(
+        fs.read_file_sync(path).expect("read remote file"),
+        b"original"
+    );
+}
+
+#[gpui::test]
 async fn test_basic_remote_editing(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     let fs = FakeFs::new(server_cx.executor());
     fs.insert_tree(

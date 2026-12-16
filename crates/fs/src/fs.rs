@@ -1,5 +1,7 @@
 pub mod fs_watcher;
 mod git_clone_progress;
+#[cfg(target_os = "macos")]
+mod macos_authorization;
 
 use parking_lot::Mutex;
 use slotmap::{KeyData, SlotMap};
@@ -100,6 +102,38 @@ impl From<PathEvent> for PathBuf {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Save authorization canceled")]
+pub struct SaveAuthorizationCanceled;
+
+pub enum SaveContent<'a> {
+    Text(&'a Rope, LineEnding),
+    Bytes(Vec<u8>),
+}
+
+impl SaveContent<'_> {
+    async fn write_to(self, writer: &mut (impl smol::io::AsyncWrite + Unpin)) -> io::Result<u64> {
+        match self {
+            Self::Text(text, line_ending) => {
+                let mut written = 0;
+                let mut writer =
+                    smol::io::BufWriter::with_capacity(text.summary().len.min(10 * 1024), writer);
+                for chunk in text::chunks_with_line_ending(text, line_ending) {
+                    writer.write_all(chunk.as_bytes()).await?;
+                    written += chunk.len() as u64;
+                }
+                writer.flush().await?;
+                Ok(written)
+            }
+            Self::Bytes(bytes) => {
+                writer.write_all(&bytes).await?;
+                writer.flush().await?;
+                Ok(bytes.len() as u64)
+            }
+        }
+    }
+}
+
 #[async_trait::async_trait]
 pub trait Fs: Send + Sync {
     async fn create_dir(&self, path: &Path) -> Result<()>;
@@ -155,7 +189,16 @@ pub trait Fs: Send + Sync {
     }
     async fn load_bytes(&self, path: &Path) -> Result<Vec<u8>>;
     async fn atomic_write(&self, path: PathBuf, text: String) -> Result<()>;
-    async fn save(&self, path: &Path, text: &Rope, line_ending: LineEnding) -> Result<()>;
+    async fn save(&self, path: &Path, text: &Rope, line_ending: LineEnding) -> Result<()> {
+        self.save_buffer(path, SaveContent::Text(text, line_ending), None)
+            .await
+    }
+    async fn save_buffer(
+        &self,
+        path: &Path,
+        content: SaveContent<'_>,
+        authorize_overwrite: Option<MTime>,
+    ) -> Result<()>;
     async fn write(&self, path: &Path, content: &[u8]) -> Result<()>;
     async fn canonicalize(&self, path: &Path) -> Result<PathBuf>;
     async fn is_file(&self, path: &Path) -> bool;
@@ -1142,21 +1185,31 @@ impl Fs for RealFs {
         Ok(())
     }
 
-    async fn save(&self, path: &Path, text: &Rope, line_ending: LineEnding) -> Result<()> {
-        let buffer_size = text.summary().len.min(10 * 1024);
+    async fn save_buffer(
+        &self,
+        path: &Path,
+        content: SaveContent<'_>,
+        authorize_overwrite: Option<MTime>,
+    ) -> Result<()> {
         if let Some(path) = path.parent() {
             self.create_dir(path)
                 .await
                 .with_context(|| format!("Failed to create directory at {:?}", path))?;
         }
-        let file = smol::fs::File::create(path)
-            .await
-            .with_context(|| format!("Failed to create file at {:?}", path))?;
-        let mut writer = smol::io::BufWriter::with_capacity(buffer_size, file);
-        for chunk in text::chunks_with_line_ending(text, line_ending) {
-            writer.write_all(chunk.as_bytes()).await?;
+        let result = smol::fs::File::create(path).await;
+        #[cfg(target_os = "macos")]
+        if let Err(error) = &result
+            && error.kind() == io::ErrorKind::PermissionDenied
+            && let Some(expected_mtime) = authorize_overwrite
+        {
+            return macos_authorization::save(path, content, expected_mtime)
+                .await
+                .with_context(|| format!("Saving {path:?} with administrator privileges"));
         }
-        writer.flush().await?;
+        #[cfg(not(target_os = "macos"))]
+        let _ = authorize_overwrite;
+        let mut file = result.with_context(|| format!("Failed to create file at {path:?}"))?;
+        content.write_to(&mut file).await?;
         Ok(())
     }
 
@@ -1615,6 +1668,8 @@ struct FakeFsState {
     job_event_subscribers: Arc<Mutex<Vec<JobEventSender>>>,
     trash: Mutex<SlotMap<TrashId, (TrashedEntry, FakeFsEntry)>>,
     remove_dir_errors: std::collections::HashMap<PathBuf, String>,
+    save_authorizations:
+        BTreeMap<PathBuf, Arc<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync>>,
     case_sensitive: bool,
     // Keyed by inode because, as on a real file system, a lock belongs to the file
     // rather than its path: a file created in place of a removed one is unlocked.
@@ -2119,6 +2174,7 @@ impl FakeFs {
             job_event_subscribers: Arc::new(Mutex::new(Vec::new())),
             trash: Mutex::new(SlotMap::with_key()),
             remove_dir_errors: Default::default(),
+            save_authorizations: Default::default(),
             case_sensitive: true,
             file_locks: Default::default(),
             file_lock_waiters: Vec::new(),
@@ -2911,6 +2967,17 @@ impl FakeFs {
         .unwrap();
     }
 
+    pub fn require_save_authorization(
+        &self,
+        path: &Path,
+        authorize: impl Fn() -> BoxFuture<'static, Result<()>> + Send + Sync + 'static,
+    ) {
+        self.state
+            .lock()
+            .save_authorizations
+            .insert(normalize_path(path), Arc::new(authorize));
+    }
+
     /// Makes subsequent `remove_dir` calls for `path` fail with `message`.
     pub fn set_remove_dir_error(&self, path: impl AsRef<Path>, message: String) {
         self.state
@@ -3586,14 +3653,33 @@ impl Fs for FakeFs {
         Ok(())
     }
 
-    async fn save(&self, path: &Path, text: &Rope, line_ending: LineEnding) -> Result<()> {
+    async fn save_buffer(
+        &self,
+        path: &Path,
+        content: SaveContent<'_>,
+        authorize_overwrite: Option<MTime>,
+    ) -> Result<()> {
         self.simulate_random_delay().await;
         let path = normalize_path(path);
-        let content = text::chunks_with_line_ending(text, line_ending).collect::<String>();
+        let authorize = self.state.lock().save_authorizations.get(&path).cloned();
+        if let Some(authorize) = authorize {
+            let Some(expected_mtime) = authorize_overwrite else {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+            };
+            authorize().await?;
+            anyhow::ensure!(
+                self.metadata(&path)
+                    .await?
+                    .is_some_and(|metadata| metadata.mtime == expected_mtime),
+                "File changed while authorizing save"
+            );
+        }
+        let mut bytes = Vec::new();
+        content.write_to(&mut bytes).await?;
         if let Some(path) = path.parent() {
             self.create_dir(path).await?;
         }
-        self.write_file_internal(path, content.into_bytes(), false)?;
+        self.write_file_internal(path, bytes, false)?;
         Ok(())
     }
 
