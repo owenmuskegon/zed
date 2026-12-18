@@ -19,6 +19,7 @@ pub mod shell_builder;
 pub mod shell_env;
 
 pub mod disambiguate;
+pub mod json;
 pub mod markdown;
 pub mod path_list;
 pub mod paths;

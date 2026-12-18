@@ -351,7 +351,7 @@ These commands modify editor options locally for the current buffer.
 
 ### Command mnemonics
 
-Zed does not ship with any command mnemonics by default, but you can define short aliases for Zed commands using the `command_aliases` setting in your settings file. When you type an alias from this map in the command palette, it resolves to the mapped command.
+You can define short aliases for Zed commands using the [`command_aliases` setting](./reference/all-settings.md#command-aliases) in your settings file. When you type an alias from this map in the command palette, it resolves to the mapped command.
 
 #### Example Configuration
 
@@ -641,7 +641,7 @@ Here are a few general Zed settings that can help you fine-tune your Vim experie
 | scroll_beyond_last_line | If set to `"one_page"`, allows scrolling up to one page beyond the last line. Set to `"off"` to prevent this behavior.                                        | `"one_page"`         |
 | vertical_scroll_margin  | The number of lines to keep above or below the cursor when scrolling. Set to `0` to allow the cursor to go up to the edges of the screen vertically.          | `3`                  |
 | gutter.line_numbers     | Controls the display of line numbers in the gutter. Set the `"line_numbers"` property to `false` to hide line numbers.                                        | `true`               |
-| command_aliases         | Object that defines aliases for commands in the command palette. You can use it to define shortcut names for commands you use often. Read below for examples. | `{}`                 |
+| command_aliases         | Object that defines aliases for commands in the command palette. You can use it to define shortcut names for commands you use often. Read below for examples. | JSON aliases         |
 
 Here's an example of these settings changed:
 

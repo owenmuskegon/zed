@@ -35,6 +35,7 @@ mod indent_guides;
 mod inlays;
 mod inline_input;
 pub mod items;
+mod json;
 mod jsx_tag_auto_close;
 mod linked_editing_ranges;
 mod lsp_ext;
@@ -1033,6 +1034,7 @@ pub struct Editor {
     highlight_order: usize,
     highlighted_rows: TypeIdHashMap<Vec<RowHighlight>>,
     background_highlights: HashMap<HighlightKey, BackgroundHighlight>,
+    json_error_highlights: Option<json::JsonErrorHighlights>,
     navigation_overlays: HashMap<NavigationOverlayKey, Arc<[NavigationTargetOverlay]>>,
     gutter_highlights: TypeIdHashMap<GutterHighlight>,
     allow_git_diff_scrollbar_markers: bool,
@@ -2420,6 +2422,7 @@ impl Editor {
             highlight_order: 0,
             highlighted_rows: Default::default(),
             background_highlights: HashMap::default(),
+            json_error_highlights: None,
             navigation_overlays: HashMap::default(),
             gutter_highlights: Default::default(),
             allow_git_diff_scrollbar_markers: false,
@@ -10094,6 +10097,12 @@ impl Editor {
                 edited_buffer,
                 source,
             } => {
+                // A successful JSON edit can be delivered after errors from sibling selections are highlighted.
+                if let Some(highlights) = &self.json_error_highlights
+                    && highlights.edit_count != multibuffer.read(cx).read(cx).edit_count()
+                {
+                    self.clear_json_errors(cx);
+                }
                 self.scrollbar_marker_state.dirty = true;
                 self.active_indent_guides_state.dirty = true;
                 self.fit_gutter_line_number_width(false, cx);

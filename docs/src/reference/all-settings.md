@@ -792,11 +792,22 @@ Disabling this setting does not erase history.
 
 ## Command Aliases {#command-aliases}
 
-- Description: Map an exact command-palette query to a replacement query or action name.
+- Description: Map a command palette alias to an action name or replacement query.
 - Setting: `command_aliases`
-- Default: `{}`
+- Default: `{"format-json": "editor::FormatJson", "json-format": "editor::FormatJson", "minify-json": "editor::MinifyJson", "json-minify": "editor::MinifyJson"}`
 
-For example:
+The command palette uses fuzzy matching for aliases of available actions.
+While editing a text file, type `json` or `json-` to see `json-format` and
+`json-minify`. Type `jsonf` to format JSON or `jsonm` to minify it.
+Aliases that expand to a search query require an exact match.
+
+In any editable text file, run {#action editor::FormatJson} or
+{#action editor::MinifyJson} to format or compact the selected JSON. With no
+selection, the command processes the entire buffer. Both commands preserve key
+order, duplicate keys, number spellings, and string escapes. Formatting follows
+the file's indentation settings.
+
+You can add your own aliases or override the defaults.
 
 ```json [settings]
 {

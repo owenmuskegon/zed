@@ -3005,13 +3005,19 @@
   //   - "proxy": "http://127.0.0.1:10809"
   "proxy": "",
   // Set to configure aliases for the command palette.
-  // When typing a query which is a key of this object, the value will be used instead.
+  // The palette suggests aliases for available actions as you type.
+  // Typing a complete alias replaces the query with its value.
   //
   // Examples:
   // {
   //   "W": "workspace::Save"
   // }
-  "command_aliases": {},
+  "command_aliases": {
+    "format-json": "editor::FormatJson",
+    "json-format": "editor::FormatJson",
+    "minify-json": "editor::MinifyJson",
+    "json-minify": "editor::MinifyJson",
+  },
   // ssh_connections is an array of ssh connections.
   // You can configure these from `project: Open Remote` in the command palette.
   // Zed's ssh support will pull configuration from your ~/.ssh too.

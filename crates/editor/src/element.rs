@@ -724,6 +724,10 @@ impl EditorElement {
             register_action(editor, window, Editor::autoindent);
             register_action(editor, window, Editor::delete_line);
             register_action(editor, window, Editor::join_lines);
+            if editor.read(cx).supports_json_transforms(cx) {
+                register_action(editor, window, Editor::format_json);
+                register_action(editor, window, Editor::minify_json);
+            }
             register_action(editor, window, Editor::sort_lines_by_length);
             register_action(editor, window, Editor::sort_lines_case_sensitive);
             register_action(editor, window, Editor::sort_lines_case_insensitive);

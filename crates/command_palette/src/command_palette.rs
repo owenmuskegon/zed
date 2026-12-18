@@ -3,7 +3,7 @@ mod persistence;
 
 use std::{
     cmp::{self, Reverse},
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
@@ -584,8 +584,16 @@ impl PickerDelegate for CommandPaletteDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> gpui::Task<()> {
         let settings = WorkspaceSettings::get_global(cx);
+        let mut aliases_by_action = HashMap::<String, Vec<SharedString>>::new();
         if let Some(alias) = settings.command_aliases.get(&query) {
             query = alias.as_ref().to_owned();
+        } else if !query.trim().is_empty() {
+            for (alias, target) in &settings.command_aliases {
+                aliases_by_action
+                    .entry(target.as_ref().to_owned())
+                    .or_default()
+                    .push(alias.into());
+            }
         }
 
         let workspace = self.workspace.clone();
@@ -609,11 +617,15 @@ impl PickerDelegate for CommandPaletteDelegate {
                 }
                 commands.sort_by_key(|command| (Reverse(command.usage), command.name.clone()));
 
-                let candidates = commands
-                    .iter()
-                    .enumerate()
-                    .map(|(ix, command)| StringMatchCandidate::new(ix, &command.name))
-                    .collect::<Vec<_>>();
+                let mut candidates = Vec::with_capacity(commands.len());
+                for (index, command) in commands.iter().enumerate() {
+                    candidates.push(StringMatchCandidate::new(index, &command.name));
+                    if let Some(aliases) = aliases_by_action.get(command.action.name()) {
+                        for alias in aliases {
+                            candidates.push(StringMatchCandidate::new(index, alias));
+                        }
+                    }
+                }
 
                 let mut matches = fuzzy_nucleo::match_strings_async(
                     Arc::new(candidates),
@@ -626,13 +638,19 @@ impl PickerDelegate for CommandPaletteDelegate {
                 )
                 .await;
 
-                let used_commands = commands
-                    .iter()
-                    .take_while(|command| command.usage.is_some())
-                    .count();
-                matches.sort_by_key(|string_match| {
-                    if string_match.candidate_id < used_commands {
-                        string_match.candidate_id
+                if !aliases_by_action.is_empty() {
+                    // Names and aliases share a command ID. Keep its highest-scoring match.
+                    let mut seen = HashSet::new();
+                    matches.retain(|result| seen.insert(result.candidate_id));
+                }
+
+                // Keep aliases in score order so a recent json-format can't outrank json-minify for jsonm.
+                matches.sort_by_key(|result| {
+                    let recent = commands.get(result.candidate_id).is_some_and(|command| {
+                        command.usage.is_some() && command.name == result.string
+                    });
+                    if recent {
+                        result.candidate_id
                     } else {
                         usize::MAX
                     }
@@ -780,11 +798,23 @@ impl PickerDelegate for CommandPaletteDelegate {
                         .justify_between()
                         .gap_2()
                         .child(
-                            HighlightedLabel::new(
-                                command.name.clone(),
-                                matching_command.positions.clone(),
-                            )
-                            .truncate(),
+                            h_flex()
+                                .min_w_0()
+                                .gap_2()
+                                .child(
+                                    HighlightedLabel::new(
+                                        matching_command.string.clone(),
+                                        matching_command.positions.clone(),
+                                    )
+                                    .truncate(),
+                                )
+                                .when(matching_command.string != command.name, |row| {
+                                    row.child(
+                                        Label::new(command.name.clone())
+                                            .color(Color::Muted)
+                                            .truncate(),
+                                    )
+                                }),
                         )
                         .child(
                             h_flex()
@@ -1484,6 +1514,111 @@ mod tests {
         cx.simulate_input("Editor::    Backspace");
         palette.read_with(cx, |palette, _| {
             assert_eq!(palette.delegate.matches[0].string, "editor: backspace");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_json_alias_suggestions(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+        let database = cx.update(|cx| CommandPaletteDB::global(cx));
+        let history = database
+            .write_command_invocation("editor: format json", "json-format")
+            .await;
+        assert!(
+            history.is_ok(),
+            "failed to seed command history: {history:?}"
+        );
+        let project = Project::test(app_state.fs.clone(), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |window, _| window.workspace().clone());
+        cx.simulate_keystrokes("cmd-n");
+        let palette = open_palette_with_history(&workspace, &[], cx);
+
+        for query in ["json-", "json"] {
+            palette.update_in(cx, |palette, window, cx| {
+                palette.set_query(query, window, cx)
+            });
+            cx.run_until_parked();
+            palette.read_with(cx, |palette, _| {
+                let mut suggestions = palette
+                    .delegate
+                    .matches
+                    .iter()
+                    .filter_map(|result| {
+                        let command = palette.delegate.commands.get(result.candidate_id)?;
+                        let action = command.action.name();
+                        matches!(action, "editor::FormatJson" | "editor::MinifyJson")
+                            .then_some((result.string.as_str(), action))
+                    })
+                    .collect::<Vec<_>>();
+                suggestions.sort_unstable();
+                assert_eq!(
+                    suggestions,
+                    [
+                        ("json-format", "editor::FormatJson"),
+                        ("json-minify", "editor::MinifyJson"),
+                    ]
+                );
+            });
+        }
+
+        cx.simulate_input("m");
+        palette.read_with(cx, |palette, _| {
+            let first = palette.delegate.matches.first();
+            assert_eq!(
+                first.map(|result| result.string.as_str()),
+                Some("json-minify")
+            );
+            assert_eq!(
+                first.map(|result| result.positions.as_slice()),
+                Some([0, 1, 2, 3, 5].as_slice())
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_json_commands_in_unsaved_buffer(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let project = Project::test(app_state.fs.clone(), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |window, _| window.workspace().clone());
+        cx.simulate_keystrokes("cmd-n");
+        cx.simulate_input("[ 1, 2 ]");
+
+        for (query, expected) in [
+            ("minify-json", "[1,2]"),
+            ("format-json", "[\n    1,\n    2\n]"),
+            ("json-minify", "[1,2]"),
+            ("json-format", "[\n    1,\n    2\n]"),
+            ("json-m", "[1,2]"),
+            ("json-f", "[\n    1,\n    2\n]"),
+            ("jsonm", "[1,2]"),
+            ("jsonf", "[\n    1,\n    2\n]"),
+            ("jsnmi", "[1,2]"),
+            ("jsnfo", "[\n    1,\n    2\n]"),
+            ("minify json", "[1,2]"),
+            ("format json", "[\n    1,\n    2\n]"),
+        ] {
+            cx.simulate_keystrokes("cmd-shift-p");
+            cx.simulate_input(query);
+            cx.simulate_keystrokes("enter");
+            let text = workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_item_as::<Editor>(cx)
+                    .map(|editor| editor.read(cx).text(cx))
+            });
+            assert_eq!(text.as_deref(), Some(expected), "{query}");
+        }
+        let notifications = workspace.read_with(cx, |workspace, _| workspace.notification_ids());
+        cx.simulate_input("!");
+        cx.simulate_keystrokes("cmd-shift-p");
+        cx.simulate_input("format-json");
+        cx.simulate_keystrokes("enter");
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.notification_ids().len(), notifications.len() + 1);
         });
     }
 

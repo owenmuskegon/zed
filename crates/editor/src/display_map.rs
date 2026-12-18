@@ -172,6 +172,7 @@ pub enum HighlightKey {
     HoverState,
     HoveredLinkState,
     InputComposition,
+    JsonError,
     MatchingBracket,
     NavigationOverlay(NavigationOverlayKey),
     PendingInput,

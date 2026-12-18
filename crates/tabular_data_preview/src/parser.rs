@@ -14,6 +14,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use text::BufferSnapshot;
 use ui::{SharedString, table_row::TableRow};
+use util::json::{JsonFormat, format_json};
 
 pub(crate) const REPARSE_DEBOUNCE: Duration = Duration::from_millis(200);
 
@@ -226,7 +227,7 @@ fn from_json_lines(buffer_snapshot: &BufferSnapshot) -> anyhow::Result<TableLike
                         .checked_sub(text.as_ptr() as usize)
                         .context("JSON value is outside the source buffer")?;
                     Ok(TableCell::from_buffer_position(
-                        compact_json(raw).into(),
+                        format_json(value, JsonFormat::Compact).into(),
                         start,
                         start + raw.len(),
                         buffer_snapshot,
@@ -243,32 +244,6 @@ fn from_json_lines(buffer_snapshot: &BufferSnapshot) -> anyhow::Result<TableLike
         line_numbers,
         number_of_cols,
     })
-}
-
-fn compact_json(raw: &str) -> String {
-    // Reserializing through Value can round numbers. Remove only insignificant
-    // whitespace from the already validated JSON instead.
-    let mut compact = String::with_capacity(raw.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    for character in raw.chars() {
-        if in_string {
-            compact.push(character);
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_string = false;
-            }
-        } else if character == '"' {
-            in_string = true;
-            compact.push(character);
-        } else if !matches!(character, ' ' | '\t' | '\r' | '\n') {
-            compact.push(character);
-        }
-    }
-    compact
 }
 
 pub fn from_buffer_with_delimiter(

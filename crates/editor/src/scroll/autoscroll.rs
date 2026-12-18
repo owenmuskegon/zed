@@ -369,7 +369,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Point<ScrollOffset>> {
-        let (_, local) = autoscroll_request?;
+        let (autoscroll, local) = autoscroll_request?;
         let em_advance = ScrollOffset::from(em_advance);
         let viewport_width = ScrollOffset::from(viewport_width);
         let scroll_width = ScrollOffset::from(scroll_width);
@@ -392,7 +392,12 @@ impl Editor {
         let mut target_left;
         let mut target_right: f64;
 
-        if self
+        if let Autoscroll::Strategy(_, Some(anchor)) = autoscroll {
+            let point = anchor.to_display_point(&display_map);
+            let layout = layouts.get(point.row().0.checked_sub(start_row.0)? as usize)?;
+            target_left = ScrollOffset::from(layout.x_for_index(point.column() as usize));
+            target_right = target_left + em_advance;
+        } else if self
             .highlighted_display_row_for_autoscroll(&display_map)
             .is_none()
         {

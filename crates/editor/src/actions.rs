@@ -589,6 +589,8 @@ actions!(
         ToggleFoldAll,
         /// Formats the entire document.
         Format,
+        /// Formats JSON in each selection or the entire buffer if nothing is selected.
+        FormatJson,
         /// Formats only the selected text.
         ///
         /// This action is only available when the active formatter can format ranges.
@@ -663,6 +665,8 @@ actions!(
         LineDown,
         /// Moves cursor up one line.
         LineUp,
+        /// Minifies JSON in each selection or the entire buffer if nothing is selected.
+        MinifyJson,
         /// Moves cursor left.
         MoveLeft,
         /// Moves the current line down.

@@ -102,10 +102,10 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: true
     pub use_system_prompts: Option<bool>,
-    /// Aliases for the command palette. When you type a key in this map,
-    /// it will be assumed to equal the value.
+    /// The command palette suggests aliases for available actions as you type.
+    /// Typing a complete alias replaces the query with its value.
     ///
-    /// Default: {}
+    /// Default: {"format-json": "editor::FormatJson", "json-format": "editor::FormatJson", "minify-json": "editor::MinifyJson", "json-minify": "editor::MinifyJson"}
     #[serde(default)]
     pub command_aliases: HashMap<String, CommandAliasTarget>,
     /// Maximum open tabs in a pane. Will not close an unsaved
